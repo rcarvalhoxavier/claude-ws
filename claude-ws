@@ -1,0 +1,638 @@
+#!/usr/bin/python3
+"""claude-ws: salva e restaura sessões do Claude Code como um workspace no tmux.
+
+Como funciona
+  * Hooks do Claude Code (SessionStart, UserPromptSubmit, SessionEnd) chamam
+    `claude-ws hook ...` e mantêm um registro: processo do claude -> session_id,
+    diretório e painel do tmux.
+  * A cada evento, o estado das sessões vivas é salvo em `last` (auto-save).
+    Um snapshot vazio nunca sobrescreve o anterior.
+  * No primeiro auto-save depois de um boot, o `last` do boot anterior é
+    preservado como `boot-anterior`. É ele que `claude-ws restore` reabre.
+
+Comandos
+  claude-ws status             sessões vivas registradas
+  claude-ws save [nome]        salva as sessões vivas (padrão: last)
+  claude-ws list               workspaces salvos
+  claude-ws show [nome]        conteúdo de um workspace
+  claude-ws restore [nome]     reabre as sessões no tmux (--dry-run, --no-attach,
+                               --into SESSAO, --history N)
+  claude-ws adopt              registra sessões que já estavam abertas antes dos hooks
+"""
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+STATE = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "claude-ws"
+)
+REG = os.path.join(STATE, "registry")
+WS = os.path.join(STATE, "workspaces")
+HIST = os.path.join(STATE, "history")
+LOG = os.path.join(STATE, "hook.log")
+LOCK = os.path.join(STATE, ".lock")
+CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+
+DEFAULT_TMUX_SESSION = os.environ.get("CLAUDE_WS_TMUX_SESSION", "claude")
+CLAUDE_CMD = os.environ.get("CLAUDE_WS_CLAUDE_CMD", "claude")
+TMUX = ["tmux"] + (["-L", os.environ["CLAUDE_WS_TMUX_SOCKET"]] if os.environ.get("CLAUDE_WS_TMUX_SOCKET") else [])
+
+LAST = "last"
+PREV_BOOT = "boot-anterior"
+HISTORY_KEEP = 30
+PROMPT_DEBOUNCE_S = 30
+GENERIC_WINDOW_NAMES = {"", "claude", "zsh", "bash", "sh", "fish", "node", "python", "python3"}
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+PANE_FMT = "\t".join(
+    ["#{pane_id}", "#{session_name}", "#{window_id}", "#{window_index}",
+     "#{window_name}", "#{pane_index}", "#{window_layout}", "#{window_panes}"]
+)
+
+
+# ---------------------------------------------------------------- utilitários
+
+def die(msg, code=1):
+    print(f"claude-ws: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def log(msg):
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 256 * 1024:
+            os.replace(LOG, LOG + ".1")
+        with open(LOG, "a") as f:
+            f.write(f"{datetime.now().isoformat(timespec='seconds')} [{os.getpid()}] {msg}\n")
+    except OSError:
+        pass
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def short_path(p):
+    home = os.path.expanduser("~")
+    return "~" + p[len(home):] if p == home or p.startswith(home + "/") else p
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def proc_stat(pid):
+    """(comm, ppid, starttime) do processo, ou None se não existe."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            data = f.read()
+    except OSError:
+        return None
+    lp, rp = data.index("("), data.rindex(")")
+    rest = data[rp + 2:].split()
+    return data[lp + 1:rp], int(rest[1]), rest[19]
+
+
+def proc_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def proc_cwd(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def proc_env(pid, key):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            for item in f.read().split(b"\0"):
+                k, _, v = item.partition(b"=")
+                if k.decode(errors="replace") == key:
+                    return v.decode(errors="replace")
+    except OSError:
+        pass
+    return None
+
+
+def proc_has_tty(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/fd/0").startswith(("/dev/pts/", "/dev/tty"))
+    except OSError:
+        return False
+
+
+def is_claude_proc(pid):
+    st = proc_stat(pid)
+    if not st:
+        return False
+    if st[0] == "claude":
+        return True
+    argv = proc_cmdline(pid)
+    return bool(argv) and (
+        os.path.basename(argv[0]) == "claude"
+        or any("@anthropic-ai/claude-code" in a for a in argv[:2])
+    )
+
+
+def is_interactive_claude(pid):
+    argv = proc_cmdline(pid)
+    if any(a in ("-p", "--print") for a in argv[1:]):
+        return False
+    return proc_has_tty(pid)
+
+
+def find_claude_ancestor():
+    pid = os.getppid()
+    for _ in range(12):
+        if pid <= 1:
+            return None
+        if is_claude_proc(pid):
+            return pid
+        st = proc_stat(pid)
+        if not st:
+            return None
+        pid = st[1]
+    return None
+
+
+def find_transcript(session_id, hint=None):
+    if hint and os.path.isfile(hint):
+        return hint
+    hits = glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", f"{session_id}.jsonl"))
+    return hits[0] if hits else None
+
+
+# ---------------------------------------------------------------- tmux
+
+def tmux(*args, check=False):
+    """stdout do comando (string, possivelmente vazia) ou None se falhou."""
+    try:
+        r = subprocess.run(TMUX + list(args), capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        if check:
+            die(f"tmux {' '.join(args)}: {e}")
+        return None
+    if r.returncode != 0:
+        if check:
+            die(f"tmux {' '.join(args)}: {r.stderr.strip()}")
+        return None
+    return r.stdout
+
+
+def tmux_panes():
+    panes = {}
+    for line in (tmux("list-panes", "-a", "-F", PANE_FMT) or "").splitlines():
+        f = line.split("\t")
+        if len(f) < 8:
+            continue
+        panes[f[0]] = {
+            "session": f[1], "window_id": f[2], "window_index": int(f[3]),
+            "window_name": f[4], "pane_index": int(f[5]), "layout": f[6],
+            "window_panes": int(f[7]),
+        }
+    return panes
+
+
+def tmux_sessions():
+    out = tmux("list-sessions", "-F", "#{session_name}")
+    return set(out.splitlines()) if out else set()
+
+
+# ---------------------------------------------------------------- registro
+
+def reg_path(pid):
+    return os.path.join(REG, f"{pid}.json")
+
+
+def alive(entry):
+    st = proc_stat(entry.get("pid", 0))
+    return bool(st) and st[2] == entry.get("proc_start") and entry.get("boot_id") == boot_id()
+
+
+def registry(gc=False):
+    live = []
+    for path in glob.glob(os.path.join(REG, "*.json")):
+        e = read_json(path)
+        if e and alive(e):
+            live.append(e)
+        elif gc:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    return live
+
+
+def register(pid, session_id, transcript=None, tmux_pane=None):
+    st = proc_stat(pid)
+    if not st:
+        return None
+    old = read_json(reg_path(pid)) or {}
+    same = old.get("session_id") == session_id and old.get("proc_start") == st[2]
+    entry = {
+        "pid": pid,
+        "proc_start": st[2],
+        "boot_id": boot_id(),
+        "session_id": session_id,
+        # diretório em que o claude foi iniciado (é dele que o --resume funciona)
+        "cwd": proc_cwd(pid) or old.get("cwd") or os.getcwd(),
+        "transcript_path": transcript or (old.get("transcript_path") if same else None),
+        "tmux_pane": tmux_pane if tmux_pane is not None else (proc_env(pid, "TMUX_PANE") or ""),
+        "registered_at": old.get("registered_at") if same else now_iso(),
+        "updated_at": now_iso(),
+    }
+    write_json(reg_path(pid), entry)
+    return entry
+
+
+# ---------------------------------------------------------------- snapshots
+
+def ws_path(name):
+    return os.path.join(WS, f"{name}.json")
+
+
+def build_snapshot(exclude_pid=None):
+    panes = tmux_panes()
+    seen, sessions = set(), []
+    for e in registry(gc=True):
+        if e["pid"] == exclude_pid or e["session_id"] in seen:
+            continue
+        seen.add(e["session_id"])
+        item = {"session_id": e["session_id"], "cwd": e["cwd"], "transcript_path": e.get("transcript_path")}
+        t = panes.get(e.get("tmux_pane") or "")
+        if t:
+            item["tmux"] = t
+        sessions.append(item)
+    sessions.sort(key=sort_key)
+    return {"version": 1, "saved_at": now_iso(), "boot_id": boot_id(), "sessions": sessions}
+
+
+def sort_key(s):
+    t = s.get("tmux")
+    if t:
+        return (0, t["session"], t["window_index"], t["pane_index"], "")
+    return (1, "", 0, 0, s["cwd"])
+
+
+def fingerprint(snap):
+    return [
+        (s["session_id"], (s.get("tmux") or {}).get("session"),
+         (s.get("tmux") or {}).get("window_index"), (s.get("tmux") or {}).get("pane_index"))
+        for s in snap.get("sessions", [])
+    ]
+
+
+class Lock:
+    def __enter__(self):
+        os.makedirs(STATE, exist_ok=True)
+        self.f = open(LOCK, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def autosave(debounce=False, exclude_pid=None):
+    last = ws_path(LAST)
+    if debounce:
+        try:
+            if time.time() - os.path.getmtime(last) < PROMPT_DEBOUNCE_S:
+                return
+        except OSError:
+            pass
+    with Lock():
+        old = read_json(last)
+        # Primeiro auto-save deste boot: preserva o estado do boot anterior.
+        if old and old.get("boot_id") != boot_id():
+            os.replace(last, ws_path(PREV_BOOT))
+            old = None
+        snap = build_snapshot(exclude_pid=exclude_pid)
+        if not snap["sessions"]:
+            return  # nunca sobrescreve um snapshot com um vazio
+        write_json(last, snap)
+        if old is None or fingerprint(old) != fingerprint(snap):
+            write_json(os.path.join(HIST, datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"), snap)
+            for f in sorted(glob.glob(os.path.join(HIST, "*.json")))[:-HISTORY_KEEP]:
+                os.remove(f)
+
+
+def default_restore_name():
+    last = read_json(ws_path(LAST))
+    if last and last.get("boot_id") != boot_id():
+        return LAST  # nada foi salvo ainda neste boot: last = estado ao desligar
+    if os.path.exists(ws_path(PREV_BOOT)):
+        return PREV_BOOT
+    return LAST
+
+
+def load_snapshot(name=None, history=None):
+    if history is not None:
+        files = sorted(glob.glob(os.path.join(HIST, "*.json")), reverse=True)
+        if not 1 <= history <= len(files):
+            die(f"histórico tem {len(files)} snapshots; use --history 1..{len(files)}")
+        return os.path.basename(files[history - 1])[:-5], read_json(files[history - 1])
+    name = name or default_restore_name()
+    snap = read_json(ws_path(name))
+    if not snap:
+        die(f"workspace '{name}' não encontrado (veja: claude-ws list)")
+    return name, snap
+
+
+# ---------------------------------------------------------------- hooks
+
+def cmd_hook(args):
+    try:
+        payload = json.load(sys.stdin) if not sys.stdin.isatty() else {}
+    except ValueError:
+        payload = {}
+    try:
+        handle_hook(args.event, payload)
+    except Exception as e:  # um hook nunca deve atrapalhar o Claude
+        log(f"hook {args.event} erro: {e!r}")
+    sys.exit(0)
+
+
+def handle_hook(event, payload):
+    pid = find_claude_ancestor()
+    sid = payload.get("session_id")
+    if not pid or not sid:
+        log(f"hook {event}: ignorado (pid={pid}, session={sid})")
+        return
+    if event in ("start", "prompt"):
+        if not is_interactive_claude(pid):
+            return
+        register(pid, sid, transcript=payload.get("transcript_path"),
+                 tmux_pane=os.environ.get("TMUX_PANE", ""))
+        autosave(debounce=(event == "prompt"))
+    elif event == "end":
+        # Só saídas explícitas (/exit, Ctrl+D, logout) tiram a sessão do workspace.
+        # Sinais (fechar a aba, desligar o PC) não mexem no snapshot.
+        if payload.get("reason") in ("prompt_input_exit", "logout"):
+            e = read_json(reg_path(pid))
+            if e and e.get("session_id") == sid:
+                os.remove(reg_path(pid))
+            autosave(exclude_pid=pid)
+
+
+# ---------------------------------------------------------------- comandos
+
+def print_table(rows, headers):
+    widths = [max(len(str(r[i])) for r in rows + [headers]) for i in range(len(headers))]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    for r in rows:
+        print(fmt.format(*r))
+
+
+def where(t):
+    return f"{t['session']}:{t['window_index']}.{t['pane_index']}" if t else "-"
+
+
+def cmd_status(args):
+    panes = tmux_panes()
+    entries = sorted(registry(), key=lambda e: e["cwd"])
+    if not entries:
+        print("Nenhuma sessão viva registrada. (Sessões abertas antes dos hooks: rode `claude-ws adopt`.)")
+        return
+    rows = []
+    for e in entries:
+        t = panes.get(e.get("tmux_pane") or "")
+        rows.append([where(t), (t or {}).get("window_name", "-"), short_path(e["cwd"]),
+                     e["session_id"][:8], e["pid"]])
+    print_table(rows, ["TMUX", "JANELA", "DIRETÓRIO", "SESSÃO", "PID"])
+
+
+def cmd_save(args):
+    name = args.name or LAST
+    if not re.match(r"^[\w.-]+$", name):
+        die("nome inválido (use letras, números, ., _ ou -)")
+    if not registry():
+        die("nenhuma sessão viva registrada (rode `claude-ws adopt` para as que já estavam abertas)")
+    if name == LAST:
+        autosave()
+        snap = read_json(ws_path(LAST))
+    else:
+        snap = build_snapshot()
+        if not snap["sessions"]:
+            die("nenhuma sessão viva registrada (rode `claude-ws adopt` para as que já estavam abertas)")
+        write_json(ws_path(name), snap)
+    n = len((snap or {}).get("sessions", []))
+    print(f"Workspace '{name}' salvo com {n} sessão(ões): {ws_path(name)}")
+
+
+def cmd_list(args):
+    files = sorted(glob.glob(os.path.join(WS, "*.json")))
+    if not files:
+        print("Nenhum workspace salvo ainda.")
+        return
+    default = default_restore_name()
+    rows = []
+    for f in files:
+        name = os.path.basename(f)[:-5]
+        snap = read_json(f) or {}
+        tag = []
+        if name == default:
+            tag.append("padrão do restore")
+        if snap.get("boot_id") and snap.get("boot_id") != boot_id():
+            tag.append("boot anterior")
+        rows.append([name, len(snap.get("sessions", [])), snap.get("saved_at", "?")[:19].replace("T", " "),
+                     ", ".join(tag)])
+    print_table(rows, ["NOME", "SESSÕES", "SALVO EM", ""])
+    print(f"\nHistórico: {len(glob.glob(os.path.join(HIST, '*.json')))} snapshots (restore --history N)")
+
+
+def cmd_show(args):
+    name, snap = load_snapshot(args.name, args.history)
+    print(f"Workspace '{name}' - salvo em {snap.get('saved_at', '?')}\n")
+    rows = []
+    for s in snap["sessions"]:
+        rows.append([where(s.get("tmux")), short_path(s["cwd"]), s["session_id"][:8],
+                     "ok" if find_transcript(s["session_id"], s.get("transcript_path")) else "sem transcript"])
+    print_table(rows, ["TMUX", "DIRETÓRIO", "SESSÃO", "HISTÓRICO"])
+
+
+def window_name(s):
+    name = (s.get("tmux") or {}).get("window_name", "")
+    if name in GENERIC_WINDOW_NAMES:
+        name = os.path.basename(s["cwd"].rstrip("/")) or "claude"
+    return name
+
+
+def launch_cmd(s):
+    if find_transcript(s["session_id"], s.get("transcript_path")):
+        return f"{CLAUDE_CMD} --resume {s['session_id']}"
+    return CLAUDE_CMD  # sessão sem mensagens: não há o que retomar
+
+
+def cmd_restore(args):
+    name, snap = load_snapshot(args.name, args.history)
+    live = {e["session_id"] for e in registry()}
+    groups, skipped = {}, []
+    for s in snap["sessions"]:
+        if s["session_id"] in live:
+            skipped.append(s)
+            continue
+        t = s.get("tmux")
+        tsess = args.into or (t["session"] if t else DEFAULT_TMUX_SESSION)
+        key = (tsess, t["window_id"]) if t else (tsess, "solo:" + s["session_id"])
+        groups.setdefault(key, []).append(s)
+
+    print(f"Workspace '{name}' (salvo em {snap.get('saved_at', '?')[:19].replace('T', ' ')})")
+    for s in skipped:
+        print(f"  = já aberta     {short_path(s['cwd'])} ({s['session_id'][:8]})")
+    if not groups:
+        print("Nada para restaurar.")
+        return
+
+    existing = tmux_sessions()
+    first = None
+    for (tsess, _), items in groups.items():
+        first = first or tsess
+        lead = items[0]
+        for i, s in enumerate(items):
+            cwd = s["cwd"] if os.path.isdir(s["cwd"]) else os.path.expanduser("~")
+            label = f"{tsess}:{window_name(lead)}" + (f" (painel {i + 1})" if len(items) > 1 else "")
+            print(f"  + {label:<34} {short_path(cwd)}  ->  {launch_cmd(s)}")
+        if args.dry_run:
+            continue
+
+        cwd0 = lead["cwd"] if os.path.isdir(lead["cwd"]) else os.path.expanduser("~")
+        if tsess in existing:
+            pane = tmux("new-window", "-d", "-t", f"{tsess}:", "-n", window_name(lead), "-c", cwd0,
+                        "-P", "-F", "#{pane_id}", check=True).strip()
+        else:
+            pane = tmux("new-session", "-d", "-s", tsess, "-n", window_name(lead), "-c", cwd0,
+                        "-P", "-F", "#{pane_id}", check=True).strip()
+            existing.add(tsess)
+        created = [(pane, lead)]
+        for s in items[1:]:
+            cwd = s["cwd"] if os.path.isdir(s["cwd"]) else os.path.expanduser("~")
+            p = tmux("split-window", "-d", "-t", pane, "-c", cwd, "-P", "-F", "#{pane_id}", check=True).strip()
+            created.append((p, s))
+        if len(items) > 1:
+            t = lead.get("tmux") or {}
+            ok = t.get("window_panes") == len(items) and tmux("select-layout", "-t", pane, t.get("layout", "")) is not None
+            if not ok:
+                tmux("select-layout", "-t", pane, "tiled")
+        for p, s in created:
+            tmux("send-keys", "-t", p, "-l", launch_cmd(s))
+            tmux("send-keys", "-t", p, "Enter")
+
+    if args.dry_run:
+        print("\n(dry-run: nada foi aberto)")
+        return
+    if args.no_attach or not sys.stdout.isatty():
+        print(f"\nPronto. Para entrar: tmux attach -t {shlex.quote(first)}")
+        return
+    if os.environ.get("TMUX"):
+        tmux("switch-client", "-t", first)
+    else:
+        os.execvp(TMUX[0], TMUX + ["attach", "-t", first])
+
+
+def cmd_adopt(args):
+    """Registra sessões interativas que já estavam abertas antes dos hooks existirem."""
+    known = {e["pid"] for e in registry()}
+    rows = []
+    for d in glob.glob("/proc/[0-9]*"):
+        pid = int(os.path.basename(d))
+        if pid in known or not is_claude_proc(pid) or not is_interactive_claude(pid):
+            continue
+        st = proc_stat(pid)
+        sid, source = None, ""
+        info = read_json(os.path.join(CLAUDE_DIR, "sessions", f"{pid}.json")) or {}
+        if info.get("sessionId") and str(info.get("procStart")) == st[2]:
+            sid, source = info["sessionId"], "~/.claude/sessions"
+        else:
+            argv = proc_cmdline(pid)
+            for i, a in enumerate(argv[:-1]):
+                if a in ("--resume", "-r") and UUID_RE.match(argv[i + 1]):
+                    sid, source = argv[i + 1], "argumento --resume"
+        if not sid:
+            rows.append(["?", short_path(proc_cwd(pid) or "?"), pid, "não identificada (ignorada)"])
+            continue
+        if not args.dry_run:
+            register(pid, sid, transcript=find_transcript(sid))
+        rows.append([sid[:8], short_path(proc_cwd(pid) or "?"), pid, source])
+    if not rows:
+        print("Nenhuma sessão nova para registrar.")
+        return
+    print_table(sorted(rows, key=lambda r: r[1]), ["SESSÃO", "DIRETÓRIO", "PID", "ORIGEM"])
+    if not args.dry_run:
+        autosave()
+        print("\nRegistradas. Snapshot 'last' atualizado.")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="claude-ws", description="Workspace de sessões do Claude Code no tmux.")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMANDO")
+
+    p = sub.add_parser("hook")  # interno: chamado pelos hooks do Claude Code
+    p.add_argument("event", choices=["start", "prompt", "end"])
+    p.set_defaults(fn=cmd_hook)
+
+    for alias in ("status", "ls"):
+        sub.add_parser(alias, help="sessões vivas registradas").set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("save", help="salva as sessões vivas (padrão: last)")
+    p.add_argument("name", nargs="?")
+    p.set_defaults(fn=cmd_save)
+
+    sub.add_parser("list", help="workspaces salvos").set_defaults(fn=cmd_list)
+
+    for cmd, fn, hlp in (("show", cmd_show, "mostra um workspace"),
+                         ("restore", cmd_restore, "reabre as sessões no tmux")):
+        p = sub.add_parser(cmd, help=hlp)
+        p.add_argument("name", nargs="?", help=f"padrão: {PREV_BOOT} (estado ao desligar) ou {LAST}")
+        p.add_argument("--history", type=int, metavar="N", help="usa o N-ésimo snapshot mais recente do histórico")
+        if cmd == "restore":
+            p.add_argument("--dry-run", action="store_true", help="só mostra o que seria aberto")
+            p.add_argument("--no-attach", action="store_true", help="não entra no tmux ao final")
+            p.add_argument("--into", metavar="SESSAO", help="abre tudo nesta sessão do tmux")
+        p.set_defaults(fn=fn)
+
+    p = sub.add_parser("adopt", help="registra sessões abertas antes dos hooks")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_adopt)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
