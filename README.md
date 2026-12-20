@@ -8,18 +8,31 @@ cada sessão na janela e no diretório em que estava.
 - **`claude-ws`**: registra, salva e restaura as sessões.
 - **`cw`**: abre uma sessão nova do Claude numa janela do tmux.
 
+## Por que usar o Claude Code no tmux
+
+- **Várias sessões lado a lado:** cada projeto numa janela do tmux, e você alterna entre
+  elas sem perder nenhuma de vista.
+- **A sessão não morre com o terminal:** fechar a aba ou perder a conexão SSH não encerra
+  o Claude. Basta `tmux attach` para voltar.
+- **Tela dividida:** o Claude num painel e um shell, um editor ou os logs no outro.
+
+O que o tmux não resolve é o desligamento do computador: o servidor do tmux morre e as
+sessões vão junto. É isso que o `claude-ws` cobre.
+
 Requisitos: Linux, tmux, Python 3 (só biblioteca padrão), jq (só para o `install.sh`).
 
 ## Instalação
 
 ```bash
-git clone <este-repo> ~/dev/wk/claude-ws
-cd ~/dev/wk/claude-ws
+git clone https://github.com/rcarvalhoxavier/claude-ws.git
+cd claude-ws
 ./install.sh          # links em ~/.local/bin + hooks no ~/.claude/settings.json
 claude-ws adopt       # registra as sessões que já estavam abertas (opcional)
 ```
 
-O `install.sh` pode rodar de novo sem duplicar nada. `./install.sh --uninstall` remove
+O `install.sh` cria links para os scripts, então mantenha o clone onde está (para
+atualizar, basta `git pull`). Ele pode rodar de novo sem duplicar nada e faz backup do
+`settings.json` antes de mexer. `./install.sh --uninstall` remove
 os links e os hooks.
 
 ## Uso
@@ -28,7 +41,7 @@ os links e os hooks.
 
 ```bash
 cw                         # janela nova no diretório atual, rodando claude
-cw ~/dev/wk/handbook-ops   # janela nova "handbook-ops" nesse diretório
+cw ~/projetos/meu-app      # janela nova "meu-app" nesse diretório
 cw . --model sonnet        # argumentos extras vão para o claude
 ```
 
@@ -92,3 +105,7 @@ O estado fica em `~/.local/state/claude-ws/`. Erros dos hooks vão para `hook.lo
   mudar entre versões. O fluxo normal (os hooks) usa só a interface documentada.
 - Só o tmux é restaurado. Abas do terminal emulador viram janelas do tmux.
 - Testado com tmux 3.4 e Claude Code 2.1.x no Linux. Usa `/proc` e não funciona no macOS.
+
+## Licença
+
+[MIT](LICENSE)
