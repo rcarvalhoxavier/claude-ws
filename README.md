@@ -54,7 +54,7 @@ cw . --model sonnet        # argumentos extras vão para o claude
 | Comando | O que faz |
 |---|---|
 | `claude-ws status` | sessões abertas agora e onde estão no tmux |
-| `claude-ws restore` | reabre o que estava aberto quando o computador desligou |
+| `claude-ws restore` | reabre o que se perdeu: o que estava aberto quando o computador desligou ou o tmux caiu |
 | `claude-ws restore --dry-run` | só mostra o que seria aberto |
 | `claude-ws restore <nome>` | reabre um workspace salvo com nome |
 | `claude-ws restore --history N` | reabre o N-ésimo snapshot automático mais recente |
@@ -79,13 +79,20 @@ Claude Code ──hooks──▶ claude-ws hook start|prompt|end
   - `UserPromptSubmit` mantém o snapshot atualizado, no máximo uma vez a cada 30 s.
   - `SessionEnd` tira a sessão do workspace só quando a saída é explícita (`/exit`, Ctrl+D).
   - Os dois primeiros rodam em segundo plano (`async`) e não atrasam o Claude.
-- **Desligar ou fechar uma aba** não dispara nenhum salvamento, então o snapshot fica como
-  estava antes. Um snapshot vazio nunca sobrescreve o anterior.
+- **Desligar o computador** (ou o tmux cair) não dispara nenhum salvamento, então o snapshot
+  fica como estava, com todas as sessões abertas. Um snapshot vazio nunca sobrescreve o
+  anterior. Já uma janela fechada enquanto as outras continuam abertas sai do próximo
+  snapshot; para recuperá-la, use o histórico (`claude-ws restore --history N`, guarda os
+  últimos 30 snapshots diferentes).
 - **Proteção entre boots:** no primeiro auto-save depois de um boot, o `last` do boot
-  anterior vira `boot-anterior`. É ele que `claude-ws restore` reabre. Assim, abrir um
-  Claude novo antes de restaurar não apaga o estado de antes do desligamento.
-- **O restore** recria as sessões e janelas do tmux na ordem salva, refaz as divisões de
-  tela e pula sessões que já estão abertas. Se uma sessão não tinha nenhuma mensagem, abre
+  anterior vira `boot-anterior`. Assim, abrir um Claude novo antes de restaurar não apaga
+  o estado de antes do desligamento.
+- **O que `claude-ws restore` reabre** (sem nome): o `last`, se ele tem sessões que não
+  estão abertas; senão, o `boot-anterior`, se ele ainda não foi restaurado. Restaurar o
+  `boot-anterior` o marca como restaurado, para que ele não volte a ser o padrão.
+- **O restore** recria as sessões e janelas do tmux na ordem salva e pula sessões que já
+  estão abertas. Só os painéis com Claude voltam: uma janela com dois Claudes volta com a
+  divisão de antes, mas um shell ou editor que estava ao lado não. Se uma sessão não tinha nenhuma mensagem, abre
   um `claude` novo no mesmo diretório.
 
 O estado fica em `~/.local/state/claude-ws/`. Erros dos hooks vão para `hook.log`.
@@ -103,7 +110,7 @@ O estado fica em `~/.local/state/claude-ws/`. Erros dos hooks vão para `hook.lo
 
 - O `adopt` lê `~/.claude/sessions/<pid>.json`, um arquivo interno do Claude Code que pode
   mudar entre versões. O fluxo normal (os hooks) usa só a interface documentada.
-- Só o tmux é restaurado. Abas do terminal emulador viram janelas do tmux.
+- Só o tmux é restaurado. Abas do emulador de terminal viram janelas do tmux.
 - Testado com tmux 3.4 e Claude Code 2.1.x no Linux. Usa `/proc` e não funciona no macOS.
 
 ## Licença

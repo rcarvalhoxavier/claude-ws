@@ -8,7 +8,11 @@ Como funciona
   * A cada evento, o estado das sessões vivas é salvo em `last` (auto-save).
     Um snapshot vazio nunca sobrescreve o anterior.
   * No primeiro auto-save depois de um boot, o `last` do boot anterior é
-    preservado como `boot-anterior`. É ele que `claude-ws restore` reabre.
+    preservado como `boot-anterior`. Assim, abrir um Claude antes de restaurar
+    não apaga o estado de antes do desligamento.
+  * `claude-ws restore` sem nome reabre o que se perdeu: o `last`, se tem
+    sessões que não estão vivas, ou o `boot-anterior`, se ainda não foi
+    restaurado (veja default_restore_name).
 
 Comandos
   claude-ws status             sessões vivas registradas
@@ -352,12 +356,33 @@ def autosave(debounce=False, exclude_pid=None):
 
 
 def default_restore_name():
+    """Qual snapshot o `restore` sem nome reabre.
+
+    * `last` de um boot anterior: nada foi salvo ainda neste boot, então o
+      `last` é o estado ao desligar.
+    * `last` deste boot com alguma sessão que não está viva: o tmux (ou o
+      Claude) caiu sem reboot, e o `last` tem o que se perdeu.
+    * `last` deste boot com tudo vivo: provavelmente um Claude foi aberto antes
+      de restaurar. Vale o `boot-anterior`, se ele ainda não foi restaurado.
+    """
     last = read_json(ws_path(LAST))
     if last and last.get("boot_id") != boot_id():
-        return LAST  # nada foi salvo ainda neste boot: last = estado ao desligar
-    if os.path.exists(ws_path(PREV_BOOT)):
+        return LAST
+    if last:
+        live = {e["session_id"] for e in registry()}
+        if any(s["session_id"] not in live for s in last.get("sessions", [])):
+            return LAST
+    prev = read_json(ws_path(PREV_BOOT))
+    if prev and not prev.get("restored_at"):
         return PREV_BOOT
     return LAST
+
+
+def mark_restored(name, snap):
+    """Marca o `boot-anterior` como restaurado, para não ser o padrão de novo."""
+    if name == PREV_BOOT and not snap.get("restored_at"):
+        snap["restored_at"] = now_iso()
+        write_json(ws_path(PREV_BOOT), snap)
 
 
 def load_snapshot(name=None, history=None):
@@ -516,7 +541,9 @@ def cmd_restore(args):
     for s in skipped:
         print(f"  = já aberta     {short_path(s['cwd'])} ({s['session_id'][:8]})")
     if not groups:
-        print("Nada para restaurar.")
+        if not args.dry_run:
+            mark_restored(name, snap)
+        print("Nada para restaurar. (Estados anteriores: claude-ws list e restore --history N.)")
         return
 
     existing = tmux_sessions()
@@ -556,6 +583,7 @@ def cmd_restore(args):
     if args.dry_run:
         print("\n(dry-run: nada foi aberto)")
         return
+    mark_restored(name, snap)
     if args.no_attach or not sys.stdout.isatty():
         print(f"\nPronto. Para entrar: tmux attach -t {shlex.quote(first)}")
         return
